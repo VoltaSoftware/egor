@@ -48,6 +48,9 @@ pub fn check_custom_shader_with_textures(
     let uniforms = Uniforms::new(&device);
     for surface_format in SURFACE_FORMATS {
         let mut pipelines = Pipelines::new(&device, surface_format, None);
+        if wgsl_source.contains("// EGOR_SPRITE_SLOTS") {
+            pipelines.enable_sprite_slots(&device, surface_format, 8);
+        }
         let texture_layout = pipelines.texture_layout_2d().clone();
         let mut layouts = vec![uniforms.layout(); uniform_sizes.len()];
         layouts.extend(std::iter::repeat_n(&texture_layout, texture_count));
@@ -129,6 +132,15 @@ fn compiled_modules(wgsl_source: &str) -> Vec<(String, String)> {
         &[false]
     };
     let mut modules = Vec::new();
+    if wgsl_source.contains("// EGOR_SPRITE_SLOTS") {
+        let prepared = crate::pipeline::sprite_slot_shader(wgsl_source, 8);
+        for surface_format in SURFACE_FORMATS {
+            modules.push((
+                format!("sprite slots, {surface_format:?} surface"),
+                custom_shader_source(&prepared, surface_format).into_owned(),
+            ));
+        }
+    }
     for &array in texture_kinds {
         let prepared = crate::prepare_texture_shader(wgsl_source, array);
         let texture = if array { "texture array" } else { "2D texture" };

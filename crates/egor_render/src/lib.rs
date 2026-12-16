@@ -889,6 +889,15 @@ impl Renderer {
             .enable_sprite_slots(&self.gpu.device, self.surface_format, count)
     }
 
+    pub fn sprite_slot_count_for(&self, shader: Option<usize>) -> usize {
+        if let Some(id) = shader
+            && self.pipelines.resolve_sprite_slots(id).is_none()
+        {
+            return 0;
+        }
+        self.sprite_slot_count()
+    }
+
     pub fn sprite_slot_count(&self) -> usize {
         self.pipelines
             .sprite_slots
@@ -985,10 +994,19 @@ impl Renderer {
                 .sprite_slots
                 .as_ref()
                 .expect("sprite slots enabled");
-            if *current_shader != Some(SPRITE_SLOT_PIPELINE) {
+            // Two slot batches can use different uniforms, even for the same
+            // WGSL program. The sentinel forces a normal batch to restore group 0.
+            if let Some(id) = shader_id {
+                let (pipeline, bindings) = self
+                    .pipelines
+                    .resolve_sprite_slots(id)
+                    .expect("only slot-capable shaders can collect atlas batches");
+                r_pass.set_pipeline(pipeline);
+                self.bind_custom(r_pass, bindings);
+            } else {
                 r_pass.set_pipeline(&slots.pipeline);
-                *current_shader = Some(SPRITE_SLOT_PIPELINE);
             }
+            *current_shader = Some(SPRITE_SLOT_PIPELINE);
             self.textures.bind_sprite_slots(
                 &self.gpu.device,
                 r_pass,
