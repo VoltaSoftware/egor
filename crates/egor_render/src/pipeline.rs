@@ -418,6 +418,12 @@ struct CustomPipelineKey {
     uniform_layouts: Vec<BindGroupLayout>,
 }
 
+pub(crate) struct SpriteSlots {
+    pub layout: BindGroupLayout,
+    pub pipeline: RenderPipeline,
+    pub count: usize,
+}
+
 /// Contains all render pipelines and bind group layouts for [`crate::Renderer`]
 ///
 /// Centralizes GPU pipeline configuration, including:
@@ -425,6 +431,7 @@ struct CustomPipelineKey {
 /// - Texture bind group layout (for sampling textures in shaders)
 /// - Camera bind group layout (for view/projection transforms)
 pub(crate) struct Pipelines {
+    pub sprite_slots: Option<SpriteSlots>,
     custom: Vec<Option<CustomPipelineBinding>>,
     /// Slots of removed custom shaders, which the next ones reuse. Their compiled pipelines stay cached.
     free_custom_slots: Vec<usize>,
@@ -470,6 +477,7 @@ impl Pipelines {
             std::array::from_fn(|kind| create_texture_bind_group_layout(device, kind == 1));
         let camera_layout = create_camera_bind_group_layout(device);
         let mut pipelines = Self {
+            sprite_slots: None,
             custom: Vec::new(),
             free_custom_slots: Vec::new(),
             compiled_custom: Vec::new(),
@@ -730,6 +738,63 @@ impl Pipelines {
         }
     }
 
+    pub fn enable_sprite_slots(
+        &mut self,
+        device: &Device,
+        format: TextureFormat,
+        count: usize,
+    ) -> bool {
+        if let Some(current) = &self.sprite_slots {
+            return current.count == count;
+        }
+        if !(2..=device.limits().max_sampled_textures_per_shader_stage as usize).contains(&count) {
+            return false;
+        }
+        let mut entries = Vec::with_capacity(count + 1);
+        for binding in 0..count as u32 {
+            entries.push(BindGroupLayoutEntry {
+                binding,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: if binding == 0 {
+                        TextureViewDimension::D2Array
+                    } else {
+                        TextureViewDimension::D2
+                    },
+                    multisampled: false,
+                },
+                count: None,
+            });
+        }
+        entries.push(BindGroupLayoutEntry {
+            binding: count as u32,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            count: None,
+        });
+        let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Sprite slots"),
+            entries: &entries,
+        });
+        let pipeline = create_primitive_pipeline(
+            device,
+            format,
+            &layout,
+            &self.camera_layout,
+            PrimitiveFragment::Slots(count),
+            false,
+            self.cache.as_ref(),
+            &|device, desc| device.create_render_pipeline(desc),
+        );
+        self.sprite_slots = Some(SpriteSlots {
+            layout,
+            pipeline,
+            count,
+        });
+        true
+    }
+
     /// The layout of a [`CustomBinding::Texture`] group.
     pub fn texture_layout_2d(&self) -> &BindGroupLayout {
         &self.texture_layout[0]
@@ -843,6 +908,7 @@ fn create_camera_bind_group_layout(device: &Device) -> BindGroupLayout {
 enum PrimitiveFragment {
     /// Sprites, shapes and text without an outline.
     Plain,
+    Slots(usize),
     /// Text with an outline.
     Outline,
     /// A flat color written over what is there.
@@ -852,11 +918,41 @@ enum PrimitiveFragment {
 impl PrimitiveFragment {
     fn entry_name(self) -> &'static str {
         match self {
-            Self::Plain => "main",
+            Self::Plain | Self::Slots(_) => "main",
             Self::Outline => "outline",
             Self::Replace => "replace",
         }
     }
+}
+
+// GLES and WebGL2 need statically named samplers. Only the selected page is
+// sampled. The instance's flat layer doubles as the page selector.
+fn sprite_slot_shader(count: usize) -> String {
+    use std::fmt::Write;
+    let mut code = format!(
+        "@group(0) @binding(0) var atlas: texture_2d_array<f32>;
+        @group(0) @binding({count}) var nearest: sampler;
+        fn egor_texture_dimensions() -> vec2<u32> {{ return textureDimensions(atlas, 0); }}\n"
+    );
+    for i in 1..count {
+        writeln!(
+            code,
+            "@group(0) @binding({i}) var page{i}: texture_2d<f32>;"
+        )
+        .unwrap();
+    }
+    code.push_str(
+        "fn egor_sample_texture(uv: vec2<f32>, layer: i32) -> vec4<f32> { switch layer {\n",
+    );
+    for i in 1..count {
+        writeln!(
+            code,
+            "case -{i}: {{ return textureSampleLevel(page{i}, nearest, uv, 0.0); }}"
+        )
+        .unwrap();
+    }
+    code.push_str("default: { return textureSampleLevel(atlas, nearest, uv, layer, 0.0); } } }");
+    include_str!("../shader.wgsl").replace("// EGOR_TEXTURE_SAMPLING", &code)
 }
 
 fn create_primitive_pipeline<R>(
@@ -871,11 +967,15 @@ fn create_primitive_pipeline<R>(
 ) -> R {
     let (blend, depth_enabled) = match fragment {
         PrimitiveFragment::Replace => (None, false),
-        PrimitiveFragment::Plain | PrimitiveFragment::Outline => {
+        PrimitiveFragment::Plain | PrimitiveFragment::Slots(_) | PrimitiveFragment::Outline => {
             (Some(BlendState::ALPHA_BLENDING), true)
         }
     };
-    let source = crate::prepare_texture_shader(include_str!("../shader.wgsl"), texture_array);
+    let source = if let PrimitiveFragment::Slots(count) = fragment {
+        sprite_slot_shader(count)
+    } else {
+        crate::prepare_texture_shader(include_str!("../shader.wgsl"), texture_array)
+    };
     let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: None,
         source: ShaderSource::Wgsl(source.into()),

@@ -19,6 +19,8 @@ pub struct GeometryBatch {
     vertices_dirty: bool,
     indices_dirty: bool,
     instances: Vec<Instance>,
+    // Only populated for ordered atlas batches. Slot zero holds the fixed array.
+    pub(crate) sprite_textures: Vec<usize>,
     /// Where each run of instances with or without a text outline starts, and whether it has one. The default
     /// shader draws each run with its own pipeline, so only outlined text pays for the outline path.
     outline_runs: Vec<(u32, bool)>,
@@ -50,6 +52,7 @@ impl GeometryBatch {
             vertices_dirty: false,
             indices_dirty: false,
             instances: Vec::with_capacity(Self::INITIAL_INSTANCE_CAPACITY),
+            sprite_textures: Vec::new(),
             outline_runs: Vec::new(),
             instance_buffer: None,
             instances_dirty: false,
@@ -134,6 +137,40 @@ impl GeometryBatch {
         self.instances.push(instance);
     }
 
+    pub fn uses_sprite_slots(&self) -> bool {
+        !self.sprite_textures.is_empty()
+    }
+
+    /// Append in painter order. Preserve nonnegative layers for the fixed array and
+    /// use negative layer numbers for standalone pages in the same draw.
+    pub fn try_push_atlas_sprite(
+        &mut self,
+        atlas: usize,
+        texture: usize,
+        mut instance: Instance,
+        capacity: usize,
+    ) -> bool {
+        if self.sprite_textures.is_empty() {
+            self.sprite_textures.push(atlas);
+        }
+        if texture != atlas {
+            let slot = self
+                .sprite_textures
+                .iter()
+                .position(|&id| id == texture)
+                .unwrap_or(self.sprite_textures.len());
+            if slot == self.sprite_textures.len() {
+                if slot >= capacity {
+                    return false;
+                }
+                self.sprite_textures.push(texture);
+            }
+            instance.texture_layer = -(slot as f32);
+        }
+        self.push_instance(instance);
+        true
+    }
+
     /// Mark the instance buffer as needing re-upload.
     #[inline(always)]
     pub fn mark_instances_dirty(&mut self) {
@@ -173,6 +210,7 @@ impl GeometryBatch {
     /// Clears CPU-side geometry and instances, keeps buffer allocations for reuse.
     /// Only marks non-empty buffers dirty to avoid redundant GPU uploads.
     pub fn clear(&mut self) {
+        self.sprite_textures.clear();
         if !self.vertices.is_empty() {
             self.vertices.clear();
             self.vertices_dirty = true;

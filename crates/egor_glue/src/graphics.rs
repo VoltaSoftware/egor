@@ -1857,6 +1857,43 @@ impl<'a> Graphics<'a> {
         );
     }
 
+    /// Enable ordered batching of a nearest-filtered array atlas and standalone
+    /// pages. Call once at startup. The slot count includes the fixed array.
+    pub fn enable_sprite_slots(&mut self, slots: usize) -> bool {
+        self.renderer.enable_sprite_slots(slots)
+    }
+
+    /// Like push_sprite_layer, for the atlas array itself or one of its separate
+    /// nearest-filtered 2D pages. Uses the regular path with custom shaders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_atlas_sprite(
+        &mut self,
+        atlas: usize,
+        texture: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uvs: [f32; 4],
+        color: [f32; 4],
+        layer: u32,
+    ) {
+        let capacity = self.renderer.sprite_slot_count();
+        if capacity == 0 || self.current_shader.is_some() || self.batch.replace_blend {
+            self.push_sprite_layer(texture, x, y, w, h, uvs, color, layer);
+            return;
+        }
+        let instance = egor_render::instance::Instance::new(
+            [w, 0.0, 0.0, h],
+            [x + w * 0.5, y + h * 0.5, self.batch.draw_depth()],
+            color,
+            uvs,
+        )
+        .with_texture_layer(layer);
+        self.batch
+            .push_atlas_sprite(atlas, texture, instance, capacity);
+    }
+
     /// Push an axis-aligned, unrotated, WHITE sprite instance directly into the
     /// batch.  Designed for the tile-map hot loop.
     #[inline(always)]

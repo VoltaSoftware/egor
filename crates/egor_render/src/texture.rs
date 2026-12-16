@@ -363,6 +363,7 @@ pub(crate) struct Textures {
     default_sampler: Sampler,
     nearest_sampler: Sampler,
     default_texture: Texture,
+    sprite_groups: std::cell::RefCell<std::collections::HashMap<Vec<usize>, BindGroup>>,
     store: Vec<Option<Texture>>,
     /// Slots of removed textures, which the next inserts reuse.
     free_slots: Vec<usize>,
@@ -393,9 +394,47 @@ impl Textures {
             default_sampler,
             nearest_sampler,
             default_texture,
+            sprite_groups: Default::default(),
             store: Vec::new(),
             free_slots: Vec::new(),
         }
+    }
+
+    pub(crate) fn bind_sprite_slots(
+        &self,
+        device: &Device,
+        pass: &mut RenderPass<'_>,
+        slots: &crate::pipeline::SpriteSlots,
+        ids: &[usize],
+    ) {
+        let mut groups = self.sprite_groups.borrow_mut();
+        if let Some(group) = groups.get(ids) {
+            pass.set_bind_group(0, group, &[]);
+            return;
+        }
+        // The combinations change as sheets are evicted. Bound the cache independently
+        // of the number of possible permutations, and always bind unused slots.
+        if groups.len() >= 256 {
+            groups.clear();
+        }
+        let mut entries = Vec::with_capacity(slots.count + 1);
+        for i in 0..slots.count {
+            entries.push(BindGroupEntry {
+                binding: i as u32,
+                resource: BindingResource::TextureView(&self.get(ids.get(i).copied()).view),
+            });
+        }
+        entries.push(BindGroupEntry {
+            binding: slots.count as u32,
+            resource: BindingResource::Sampler(&self.nearest_sampler),
+        });
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Sprite slots"),
+            layout: &slots.layout,
+            entries: &entries,
+        });
+        pass.set_bind_group(0, &group, &[]);
+        groups.insert(ids.to_vec(), group);
     }
 
     fn push(&mut self, texture: Texture) -> usize {
@@ -414,6 +453,7 @@ impl Textures {
     /// Frees texture `id` and its linear variant; their slots go to the next inserts. Removing a linear variant
     /// alone leaves its source, which makes a new variant when next asked.
     pub fn remove(&mut self, id: usize) {
+        self.sprite_groups.get_mut().clear();
         let Some(texture) = self.store.get_mut(id).and_then(Option::take) else {
             return;
         };
@@ -468,6 +508,7 @@ impl Textures {
     /// Puts `texture` in slot `id`, rebinding the slot's linear variant to its image so the
     /// old image isn't kept alive.
     fn replace_slot(&mut self, device: &Device, id: usize, mut texture: Texture) {
+        self.sprite_groups.get_mut().clear();
         let Some(Some(old)) = self.store.get(id) else {
             log::error!("[egor] can't replace texture {id}: it doesn't exist");
             return;
