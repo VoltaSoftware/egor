@@ -177,9 +177,11 @@ impl PrimitiveBatch {
         texture: usize,
         instance: Instance,
         capacity: usize,
+        shader_id: Option<usize>,
     ) {
         if let Some(last) = self.batches.last_mut()
             && last.geometry.uses_sprite_slots()
+            && last.shader_id == shader_id
             && last.texture_id == Some(atlas)
             && last.scissor == self.scissor
             && last.camera_slot == self.camera_slot
@@ -190,7 +192,7 @@ impl PrimitiveBatch {
         {
             return;
         }
-        let mut entry = self.new_entry(Some(atlas), None);
+        let mut entry = self.new_entry(Some(atlas), shader_id);
         let added = entry
             .geometry
             .try_push_atlas_sprite(atlas, texture, instance, capacity);
@@ -414,19 +416,24 @@ mod tests {
             .with_texture_layer(5)
         };
         for (i, texture) in [2, 7, 2, 9, 7, 8, 1, 2].into_iter().enumerate() {
-            batch.push_atlas_sprite(7, texture, sprite(i as f32), 4);
+            batch.push_atlas_sprite(7, texture, sprite(i as f32), 4, None);
         }
         batch.set_scissor(Some((0, 0, 4, 4)));
-        batch.push_atlas_sprite(7, 1, sprite(8.), 4);
+        batch.push_atlas_sprite(7, 1, sprite(8.), 4, None);
+        batch.push_atlas_sprite(7, 1, sprite(9.), 4, Some(2));
+        batch.push_atlas_sprite(7, 2, sprite(10.), 4, Some(2));
+        batch.push_atlas_sprite(7, 2, sprite(11.), 4, Some(3));
         // A regular draw of the same array must not enter the slot shader.
-        assert!(batch.ensure_batch(Some(7), None));
-        batch.push_instance_unchecked(sprite(9.));
+        assert!(batch.ensure_batch(Some(7), Some(3)));
+        batch.push_instance_unchecked(sprite(12.));
         let entries = batch.drain_all();
         let runs: Vec<_> = entries
             .iter()
             .map(|b| b.geometry.instances().len())
             .collect();
-        assert_eq!(runs, [6, 2, 1, 1]);
+        assert_eq!(runs, [6, 2, 1, 2, 1, 1]);
+        assert_eq!(entries[3].shader_id, Some(2));
+        assert_eq!(entries[4].shader_id, Some(3));
         let instances = entries.iter().flat_map(|b| b.geometry.instances());
         let layers: Vec<_> = instances
             .enumerate()
@@ -435,9 +442,12 @@ mod tests {
                 s.texture_layer
             })
             .collect();
-        assert_eq!(layers, [-1., 5., -1., -2., 5., -3., -1., -2., -1., 5.]);
+        assert_eq!(
+            layers,
+            [-1., 5., -1., -2., 5., -3., -1., -2., -1., -1., -2., -1., 5.]
+        );
         batch.recycle(entries);
-        batch.push_atlas_sprite(7, 9, sprite(0.), 4);
+        batch.push_atlas_sprite(7, 9, sprite(0.), 4, None);
         assert_eq!(batch.batches[0].geometry.instances()[0].texture_layer, -1.);
     }
 

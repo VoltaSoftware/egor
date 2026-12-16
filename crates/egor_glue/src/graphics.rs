@@ -1864,7 +1864,10 @@ impl<'a> Graphics<'a> {
     }
 
     /// Like push_sprite_layer, for the atlas array itself or one of its separate
-    /// nearest-filtered 2D pages. Uses the regular path with custom shaders.
+    /// nearest-filtered 2D pages. Custom shaders can opt in with both
+    /// `// EGOR_TEXTURE_SAMPLING` and `// EGOR_SPRITE_SLOTS` after enabling
+    /// slots. Pass the signed layer through unchanged and use same-sized pages
+    /// if consulting egor_texture_dimensions(). Otherwise the regular path applies.
     #[allow(clippy::too_many_arguments)]
     pub fn push_atlas_sprite(
         &mut self,
@@ -1878,8 +1881,8 @@ impl<'a> Graphics<'a> {
         color: [f32; 4],
         layer: u32,
     ) {
-        let capacity = self.renderer.sprite_slot_count();
-        if capacity == 0 || self.current_shader.is_some() || self.batch.replace_blend {
+        let capacity = self.renderer.sprite_slot_count_for(self.current_shader);
+        if capacity == 0 || self.batch.replace_blend {
             self.push_sprite_layer(texture, x, y, w, h, uvs, color, layer);
             return;
         }
@@ -1891,7 +1894,7 @@ impl<'a> Graphics<'a> {
         )
         .with_texture_layer(layer);
         self.batch
-            .push_atlas_sprite(atlas, texture, instance, capacity);
+            .push_atlas_sprite(atlas, texture, instance, capacity, self.current_shader);
     }
 
     /// Push an axis-aligned, unrotated, WHITE sprite instance directly into the

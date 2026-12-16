@@ -166,6 +166,7 @@ pub(crate) fn custom_shader_source(
 
 struct CompiledCustomPipeline {
     pipeline: [RenderPipeline; 2],
+    slots: Option<RenderPipeline>,
 }
 
 impl CompiledCustomPipeline {
@@ -196,6 +197,7 @@ enum Program {
     Custom {
         wgsl_source: String,
         uniform_layouts: Vec<BindGroupLayout>,
+        slots: Option<(BindGroupLayout, usize)>,
     },
     /// egor's own shader (`shader.wgsl`), with this fragment body.
     Builtin(PrimitiveFragment),
@@ -232,6 +234,7 @@ struct BuiltPipelines<R> {
     normal: R,
     /// The texture-array variant, for shaders that sample egor's texture.
     array: Option<R>,
+    slots: Option<R>,
 }
 
 impl BuiltPipelines<RenderPipeline> {
@@ -239,17 +242,19 @@ impl BuiltPipelines<RenderPipeline> {
         let array = self.array.unwrap_or_else(|| self.normal.clone());
         CompiledCustomPipeline {
             pipeline: [self.normal, array],
+            slots: self.slots,
         }
     }
 }
 
 impl PipelineCompile {
     fn build<R>(&self, create: CreatePipeline<'_, R>) -> BuiltPipelines<R> {
-        let (wgsl_source, uniform_layouts) = match &self.program {
+        let (wgsl_source, uniform_layouts, slots) = match &self.program {
             Program::Custom {
                 wgsl_source,
                 uniform_layouts,
-            } => (wgsl_source, uniform_layouts),
+                slots,
+            } => (wgsl_source, uniform_layouts, slots),
             Program::Builtin(fragment) => {
                 let primitive = |array: bool| {
                     create_primitive_pipeline(
@@ -266,16 +271,16 @@ impl PipelineCompile {
                 return BuiltPipelines {
                     normal: primitive(false),
                     array: Some(primitive(true)),
+                    slots: None,
                 };
             }
         };
         let uniform_layouts: Vec<&BindGroupLayout> = uniform_layouts.iter().collect();
-        let build = |array| {
-            let source = crate::prepare_texture_shader(wgsl_source, array);
+        let build = |layout: &BindGroupLayout, source: String| {
             create_custom_pipeline(
                 &self.device,
                 self.surface_format,
-                &self.texture_layout[usize::from(array)],
+                layout,
                 &self.camera_layout,
                 &uniform_layouts,
                 &source,
@@ -283,12 +288,20 @@ impl PipelineCompile {
                 create,
             )
         };
-        let array = wgsl_source
-            .contains("// EGOR_TEXTURE_SAMPLING")
-            .then(|| build(true));
         BuiltPipelines {
-            normal: build(false),
-            array,
+            normal: build(
+                &self.texture_layout[0],
+                crate::prepare_texture_shader(wgsl_source, false),
+            ),
+            array: wgsl_source.contains("// EGOR_TEXTURE_SAMPLING").then(|| {
+                build(
+                    &self.texture_layout[1],
+                    crate::prepare_texture_shader(wgsl_source, true),
+                )
+            }),
+            slots: slots
+                .as_ref()
+                .map(|(layout, count)| build(layout, sprite_slot_shader(wgsl_source, *count))),
         }
     }
 
@@ -307,7 +320,16 @@ impl PipelineCompile {
             Some(pipeline) => Some(pipeline.await),
             None => None,
         };
-        BuiltPipelines { normal, array }.into_compiled()
+        let slots = match built.slots {
+            Some(pipeline) => Some(pipeline.await),
+            None => None,
+        };
+        BuiltPipelines {
+            normal,
+            array,
+            slots,
+        }
+        .into_compiled()
     }
 }
 
@@ -416,6 +438,7 @@ struct CustomPipelineKey {
     wgsl_source: String,
     surface_format: TextureFormat,
     uniform_layouts: Vec<BindGroupLayout>,
+    slot_count: Option<usize>,
 }
 
 pub(crate) struct SpriteSlots {
@@ -689,7 +712,17 @@ impl Pipelines {
             "custom shader layouts and bindings must have the same length"
         );
 
+        // Only opt in nearest-filtered atlas shaders which use the signed layer
+        // convention. Ordinary and outlined draws still need the original variants.
+        let slots = self.sprite_slots.as_ref().filter(|_| {
+            wgsl_source.contains("// EGOR_SPRITE_SLOTS")
+                && wgsl_source.contains("// EGOR_TEXTURE_SAMPLING")
+                && bindings
+                    .iter()
+                    .all(|b| matches!(b, CustomBinding::Uniform(_)))
+        });
         let cache_key = CustomPipelineKey {
+            slot_count: slots.map(|s| s.count),
             wgsl_source: wgsl_source.to_owned(),
             surface_format,
             uniform_layouts: uniform_layouts
@@ -709,6 +742,7 @@ impl Pipelines {
                 program: Program::Custom {
                     wgsl_source: cache_key.wgsl_source.clone(),
                     uniform_layouts: cache_key.uniform_layouts.clone(),
+                    slots: slots.map(|s| (s.layout.clone(), s.count)),
                 },
             });
             self.custom_cache.insert(cache_key, id);
@@ -813,6 +847,15 @@ impl Pipelines {
         {
             *texture = Some(texture_id);
         }
+    }
+
+    pub fn resolve_sprite_slots(
+        &self,
+        shader_id: usize,
+    ) -> Option<(&RenderPipeline, &[CustomBinding])> {
+        let custom = self.custom.get(shader_id)?.as_ref()?;
+        let compiled = self.ready(custom.compiled_pipeline_id)?;
+        Some((compiled.slots.as_ref()?, &custom.bindings))
     }
 
     pub fn resolve_with_replace(
@@ -927,7 +970,7 @@ impl PrimitiveFragment {
 
 // GLES and WebGL2 need statically named samplers. Only the selected page is
 // sampled. The instance's flat layer doubles as the page selector.
-fn sprite_slot_shader(count: usize) -> String {
+pub(crate) fn sprite_slot_shader(source: &str, count: usize) -> String {
     use std::fmt::Write;
     let mut code = format!(
         "@group(0) @binding(0) var atlas: texture_2d_array<f32>;
@@ -952,7 +995,7 @@ fn sprite_slot_shader(count: usize) -> String {
         .unwrap();
     }
     code.push_str("default: { return textureSampleLevel(atlas, nearest, uv, layer, 0.0); } } }");
-    include_str!("../shader.wgsl").replace("// EGOR_TEXTURE_SAMPLING", &code)
+    source.replace("// EGOR_TEXTURE_SAMPLING", &code)
 }
 
 fn create_primitive_pipeline<R>(
@@ -972,7 +1015,7 @@ fn create_primitive_pipeline<R>(
         }
     };
     let source = if let PrimitiveFragment::Slots(count) = fragment {
-        sprite_slot_shader(count)
+        sprite_slot_shader(include_str!("../shader.wgsl"), count)
     } else {
         crate::prepare_texture_shader(include_str!("../shader.wgsl"), texture_array)
     };
@@ -1152,6 +1195,43 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return input.position;
 }
 "#;
+
+    #[test]
+    fn slot_shaders_keep_regular_variants_and_distinct_material_bindings() {
+        let (device, _) = Device::noop(&wgpu::DeviceDescriptor::default());
+        let format = TextureFormat::Rgba8UnormSrgb;
+        let mut pipelines = Pipelines::new(&device, format, None);
+        let layout = create_camera_bind_group_layout(&device);
+        let source = format!("// EGOR_SPRITE_SLOTS\n// EGOR_TEXTURE_SAMPLING\n{CUSTOM_SHADER}");
+        let add = |p: &mut Pipelines, uniform| {
+            p.add_custom(
+                &device,
+                format,
+                &source,
+                &[&layout],
+                vec![CustomBinding::Uniform(uniform)],
+            )
+        };
+        let before = add(&mut pipelines, 0);
+        assert!(pipelines.enable_sprite_slots(&device, format, 8));
+        assert!(pipelines.resolve_sprite_slots(before).is_none());
+        let a = add(&mut pipelines, 1);
+        let b = add(&mut pipelines, 2);
+        let (first, first_bindings) = pipelines.resolve_sprite_slots(a).unwrap();
+        let (second, second_bindings) = pipelines.resolve_sprite_slots(b).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first_bindings, &[CustomBinding::Uniform(1)]);
+        assert_eq!(second_bindings, &[CustomBinding::Uniform(2)]);
+        for array in [true, false] {
+            assert_ne!(
+                first,
+                pipelines
+                    .resolve_with_replace(Some(a), false, array)
+                    .unwrap()
+                    .0
+            );
+        }
+    }
 
     #[test]
     fn background_compiles_hand_their_pipelines_to_the_shaders_waiting_for_them() {
