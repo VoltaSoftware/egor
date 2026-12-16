@@ -38,7 +38,7 @@ pub struct PrimitiveBatch {
     render_target: Option<usize>,
     draw_depth: f32,
     has_rt_overrides: bool,
-    replace_blend: bool,
+    pub(crate) replace_blend: bool,
 }
 
 impl Default for PrimitiveBatch {
@@ -109,6 +109,7 @@ impl PrimitiveBatch {
     ) -> Option<(&mut [Vertex], &mut [u16], u16)> {
         // only reuse last batch if it matches and won't overflow
         if let Some(last) = self.batches.last()
+            && !last.geometry.uses_sprite_slots()
             && last.texture_id == texture_id
             && last.shader_id == shader_id
             && last.scissor == self.scissor
@@ -154,6 +155,7 @@ impl PrimitiveBatch {
     ) {
         if let Some(last) = self.batches.last_mut()
             && last.texture_id == texture_id
+            && !last.geometry.uses_sprite_slots()
             && last.shader_id == shader_id
             && last.scissor == self.scissor
             && last.camera_slot == self.camera_slot
@@ -166,6 +168,33 @@ impl PrimitiveBatch {
 
         let mut entry = self.new_entry_for_target(texture_id, shader_id, render_target);
         entry.geometry.push_instance(instance);
+        self.batches.push(entry);
+    }
+
+    pub(crate) fn push_atlas_sprite(
+        &mut self,
+        atlas: usize,
+        texture: usize,
+        instance: Instance,
+        capacity: usize,
+    ) {
+        if let Some(last) = self.batches.last_mut()
+            && last.geometry.uses_sprite_slots()
+            && last.texture_id == Some(atlas)
+            && last.scissor == self.scissor
+            && last.camera_slot == self.camera_slot
+            && last.render_target == self.render_target
+            && last
+                .geometry
+                .try_push_atlas_sprite(atlas, texture, instance, capacity)
+        {
+            return;
+        }
+        let mut entry = self.new_entry(Some(atlas), None);
+        let added = entry
+            .geometry
+            .try_push_atlas_sprite(atlas, texture, instance, capacity);
+        debug_assert!(added);
         self.batches.push(entry);
     }
 
@@ -193,6 +222,7 @@ impl PrimitiveBatch {
     ) -> bool {
         if let Some(last) = self.batches.last_mut() {
             if last.texture_id == texture_id
+                && !last.geometry.uses_sprite_slots()
                 && last.shader_id == shader_id
                 && last.scissor == self.scissor
                 && last.camera_slot == self.camera_slot
@@ -370,6 +400,46 @@ pub enum Anchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_atlas_batches_split_at_capacity_and_state_changes() {
+        let mut batch = PrimitiveBatch::default();
+        let sprite = |x: f32| {
+            Instance::new(
+                [1., 0., 0., 1.],
+                [x, 0., 0.],
+                [1., 1., 1., 0.5],
+                [0., 0., 1., 1.],
+            )
+            .with_texture_layer(5)
+        };
+        for (i, texture) in [2, 7, 2, 9, 7, 8, 1, 2].into_iter().enumerate() {
+            batch.push_atlas_sprite(7, texture, sprite(i as f32), 4);
+        }
+        batch.set_scissor(Some((0, 0, 4, 4)));
+        batch.push_atlas_sprite(7, 1, sprite(8.), 4);
+        // A regular draw of the same array must not enter the slot shader.
+        assert!(batch.ensure_batch(Some(7), None));
+        batch.push_instance_unchecked(sprite(9.));
+        let entries = batch.drain_all();
+        let runs: Vec<_> = entries
+            .iter()
+            .map(|b| b.geometry.instances().len())
+            .collect();
+        assert_eq!(runs, [6, 2, 1, 1]);
+        let instances = entries.iter().flat_map(|b| b.geometry.instances());
+        let layers: Vec<_> = instances
+            .enumerate()
+            .map(|(i, s)| {
+                assert_eq!(s.translate[0], i as f32);
+                s.texture_layer
+            })
+            .collect();
+        assert_eq!(layers, [-1., 5., -1., -2., 5., -3., -1., -2., -1., 5.]);
+        batch.recycle(entries);
+        batch.push_atlas_sprite(7, 9, sprite(0.), 4);
+        assert_eq!(batch.batches[0].geometry.instances()[0].texture_layer, -1.);
+    }
 
     #[test]
     fn drop_gpu_resources_clears_recycled_batches_and_state() {

@@ -173,6 +173,7 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
 /// A draw's `current_shader` while the default shader's outline pipeline is bound. No custom shader has this id,
 /// so the next plain or custom batch binds its own pipeline again.
 const OUTLINE_PIPELINE: usize = usize::MAX;
+const SPRITE_SLOT_PIPELINE: usize = usize::MAX - 1;
 
 /// Low-level GPU renderer built on `wgpu`
 ///
@@ -883,6 +884,18 @@ impl Renderer {
         })
     }
 
+    pub fn enable_sprite_slots(&mut self, count: usize) -> bool {
+        self.pipelines
+            .enable_sprite_slots(&self.gpu.device, self.surface_format, count)
+    }
+
+    pub fn sprite_slot_count(&self) -> usize {
+        self.pipelines
+            .sprite_slots
+            .as_ref()
+            .map_or(0, |slots| slots.count)
+    }
+
     /// Binds pipeline, texture, and shared quad buffers once for a render pass.
     /// Returns the previously bound (texture_id, shader_id) so the caller can
     /// track state and skip redundant calls between batches.
@@ -966,7 +979,23 @@ impl Renderer {
         let texture_array = texture.is_array();
         let mut texture_kind_changed =
             self.textures.get(*current_texture).is_array() != texture_array;
-        if *current_texture != texture_id {
+        if batch.uses_sprite_slots() {
+            let slots = self
+                .pipelines
+                .sprite_slots
+                .as_ref()
+                .expect("sprite slots enabled");
+            if *current_shader != Some(SPRITE_SLOT_PIPELINE) {
+                r_pass.set_pipeline(&slots.pipeline);
+                *current_shader = Some(SPRITE_SLOT_PIPELINE);
+            }
+            self.textures.bind_sprite_slots(
+                &self.gpu.device,
+                r_pass,
+                slots,
+                &batch.sprite_textures,
+            );
+        } else if *current_texture != texture_id || *current_shader == Some(SPRITE_SLOT_PIPELINE) {
             texture.bind(r_pass, 0);
             *current_texture = texture_id;
         }
@@ -1002,8 +1031,8 @@ impl Renderer {
             texture_kind_changed = false;
         };
         // Custom shaders and flat replacements draw a whole batch with one pipeline.
-        let default_shader = shader_id.is_none() && !replace_blend;
-        if !default_shader {
+        let default_shader = shader_id.is_none() && !replace_blend && !batch.uses_sprite_slots();
+        if !default_shader && !batch.uses_sprite_slots() {
             bind(r_pass, false);
         }
 
